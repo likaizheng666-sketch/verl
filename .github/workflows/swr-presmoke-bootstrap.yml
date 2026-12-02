@@ -1,4 +1,4 @@
-name: Check SWR presmoke repository
+name: Try first push to SWR
 
 on:
   push:
@@ -9,116 +9,44 @@ permissions: {}
 
 env:
   SWR_REGISTRY: swr.cn-north-12.myhuaweicloud.com
-  SWR_REPOSITORY: base_image/ascend-ci/verl/verl-presmoke
+  SWR_IMAGE: swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/verl/verl-presmoke:bootstrap-${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
-  check-repository:
+  first-push:
     if: github.repository == 'likaizheng666-sketch/verl'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    env:
-      SWR_USERNAME: ${{ secrets.SWR_USERNAME }}
-      SWR_PASSWORD: ${{ secrets.SWR_PASSWORD }}
     steps:
-      - name: Verify Docker login
+      - name: Log in to SWR
+        env:
+          SWR_USERNAME: ${{ secrets.SWR_USERNAME }}
+          SWR_PASSWORD: ${{ secrets.SWR_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
+          DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/swr-docker.XXXXXXXX")
           export DOCKER_CONFIG
-          DOCKER_CONFIG=$(mktemp -d "${RUNNER_TEMP}/swr-login.XXXXXXXX")
-          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf 'DOCKER_CONFIG=%s\n' "$DOCKER_CONFIG" >> "$GITHUB_ENV"
           printf '%s' "$SWR_PASSWORD" | docker login "$SWR_REGISTRY" --username "$SWR_USERNAME" --password-stdin
 
-      - name: Query the SWR repository
-        id: repository
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import base64
-          import http.client
-          import json
-          import os
-          import sys
-          from urllib.parse import urlencode
-
-          registry = os.environ['SWR_REGISTRY']
-          repository = os.environ['SWR_REPOSITORY']
-          username = os.environ['SWR_USERNAME']
-          password = os.environ['SWR_PASSWORD']
-          if not username or not password:
-              sys.exit('Set SWR_USERNAME and SWR_PASSWORD in repository secrets.')
-
-          connection = http.client.HTTPSConnection(registry, timeout=30)
-          credentials = base64.b64encode(f'{username}:{password}'.encode()).decode()
-          query = urlencode({'service': 'dockyard', 'scope': f'repository:{repository}:pull,push'})
-          connection.request('GET', f'/swr/auth/v2/registry/auth/?{query}',
-                             headers={'Authorization': f'Basic {credentials}'})
-          response = connection.getresponse()
-          if response.status != 200:
-              sys.exit(f'SWR authentication returned HTTP {response.status}.')
-          authentication = json.load(response)
-          token = authentication.get('token') or authentication.get('access_token')
-          if not token:
-              sys.exit('SWR authentication returned no registry token.')
-
-          # Report the registry's explicit claims for this repository without logging the token.
-          token_fields = token.split('.')
-          if len(token_fields) == 3:
-              try:
-                  claims = json.loads(base64.urlsafe_b64decode(token_fields[1] + '==='))
-                  access = {
-                      action
-                      for entry in claims.get('access', [])
-                      if entry.get('type') == 'repository' and entry.get('name') == repository
-                      for action in entry.get('actions', [])
-                      if action in ('pull', 'push', '*')
-                  }
-                  print(f'Registry token grants for the target repository: {sorted(access)}')
-              except (ValueError, TypeError, AttributeError):
-                  print('Repository grant claims unavailable.')
-
-          connection.request('GET', f'/v2/{repository}/tags/list?n=1',
-                             headers={'Authorization': f'Bearer {token}'})
-          response = connection.getresponse()
-          if response.status == 200:
-              state = 'exists'
-          elif response.status == 404 and any(
-              error.get('code') == 'NAME_UNKNOWN' for error in json.load(response).get('errors', [])
-          ):
-              state = 'missing'
-          else:
-              try:
-                  errors = json.load(response).get('errors', [])
-                  for error in errors:
-                      code = error.get('code')
-                      if code in ('UNAUTHORIZED', 'DENIED', 'NAME_UNKNOWN', 'MANIFEST_UNKNOWN', 'UNSUPPORTED'):
-                          print(f'Registry error code: {code}')
-              except (ValueError, TypeError, AttributeError):
-                  pass
-              sys.exit(f'SWR returned HTTP {response.status} while querying {repository}.')
-
-          print(f'{repository}: {state}')
-          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
-              print(f'state={state}', file=output)
-          PY
-
-      - name: Create the repository by first push
-        if: steps.repository.outputs.state == 'missing'
+      - name: Build a small ARM64 image
         shell: bash
         run: |
           set -euo pipefail
-          workdir=$(mktemp -d "${RUNNER_TEMP}/swr-bootstrap.XXXXXXXX")
-          trap 'rm -rf -- "$workdir"' EXIT
-          export DOCKER_CONFIG="$workdir/docker"
-          mkdir -p "$DOCKER_CONFIG" "$workdir/context"
-          printf '%s' "$SWR_PASSWORD" | docker login "$SWR_REGISTRY" \
-            --username "$SWR_USERNAME" --password-stdin
-
-          printf '%s\n' 'FROM scratch' 'COPY marker.txt /marker.txt' > "$workdir/context/Dockerfile"
-          printf '%s\n' 'verl SWR repository bootstrap' > "$workdir/context/marker.txt"
-          image="$SWR_REGISTRY/$SWR_REPOSITORY:bootstrap-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          context=$(mktemp -d "$RUNNER_TEMP/swr-image.XXXXXXXX")
+          trap 'rm -rf -- "$context"' EXIT
+          printf '%s\n' 'FROM scratch' 'COPY marker.txt /marker.txt' > "$context/Dockerfile"
+          printf '%s\n' 'verl SWR repository bootstrap' > "$context/marker.txt"
           docker buildx build --platform linux/arm64 --load --provenance=false --sbom=false \
-            --tag "$image" "$workdir/context"
-          docker push "$image"
-          docker buildx imagetools inspect "$image" > /dev/null
-          printf 'Verified `%s` in SWR.\n' "$image" >> "$GITHUB_STEP_SUMMARY"
+            --tag "$SWR_IMAGE" "$context"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$SWR_IMAGE")" = linux/arm64
+
+      - name: Push to the target repository
+        run: docker image push "$SWR_IMAGE"
+
+      - name: Verify the remote tag
+        run: docker buildx imagetools inspect "$SWR_IMAGE"
+
+      - name: Log out of SWR
+        if: always() && env.DOCKER_CONFIG != ''
+        run: docker logout "$SWR_REGISTRY"
