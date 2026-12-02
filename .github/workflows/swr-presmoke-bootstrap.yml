@@ -1,0 +1,91 @@
+name: Check SWR presmoke repository
+
+on:
+  push:
+    branches: [ci/swr-presmoke-bootstrap]
+    paths: [.github/workflows/swr-presmoke-bootstrap.yml]
+
+permissions: {}
+
+env:
+  SWR_REGISTRY: swr.cn-north-12.myhuaweicloud.com
+  SWR_REPOSITORY: base_image/ascend-ci/verl/verl-presmoke
+
+jobs:
+  check-repository:
+    if: github.repository == 'likaizheng666-sketch/verl'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      SWR_USERNAME: ${{ secrets.SWR_USERNAME }}
+      SWR_PASSWORD: ${{ secrets.SWR_PASSWORD }}
+    steps:
+      - name: Query the SWR repository
+        id: repository
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64
+          import http.client
+          import json
+          import os
+          import sys
+          from urllib.parse import urlencode
+
+          registry = os.environ['SWR_REGISTRY']
+          repository = os.environ['SWR_REPOSITORY']
+          username = os.environ['SWR_USERNAME']
+          password = os.environ['SWR_PASSWORD']
+          if not username or not password:
+              sys.exit('Set SWR_USERNAME and SWR_PASSWORD in repository secrets.')
+
+          connection = http.client.HTTPSConnection(registry, timeout=30)
+          credentials = base64.b64encode(f'{username}:{password}'.encode()).decode()
+          query = urlencode({'service': 'dockyard', 'scope': f'repository:{repository}:pull'})
+          connection.request('GET', f'/swr/auth/v2/registry/auth/?{query}',
+                             headers={'Authorization': f'Basic {credentials}'})
+          response = connection.getresponse()
+          if response.status != 200:
+              sys.exit(f'SWR authentication returned HTTP {response.status}.')
+          authentication = json.load(response)
+          token = authentication.get('token') or authentication.get('access_token')
+          if not token:
+              sys.exit('SWR authentication returned no registry token.')
+
+          connection.request('GET', f'/v2/{repository}/tags/list?n=1',
+                             headers={'Authorization': f'Bearer {token}'})
+          response = connection.getresponse()
+          if response.status == 200:
+              state = 'exists'
+          elif response.status == 404 and any(
+              error.get('code') == 'NAME_UNKNOWN' for error in json.load(response).get('errors', [])
+          ):
+              state = 'missing'
+          else:
+              sys.exit(f'SWR returned HTTP {response.status} while querying {repository}.')
+
+          print(f'{repository}: {state}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              print(f'state={state}', file=output)
+          PY
+
+      - name: Create the repository by first push
+        if: steps.repository.outputs.state == 'missing'
+        shell: bash
+        run: |
+          set -euo pipefail
+          workdir=$(mktemp -d "${RUNNER_TEMP}/swr-bootstrap.XXXXXXXX")
+          trap 'rm -rf -- "$workdir"' EXIT
+          export DOCKER_CONFIG="$workdir/docker"
+          mkdir -p "$DOCKER_CONFIG" "$workdir/context"
+          printf '%s' "$SWR_PASSWORD" | docker login "$SWR_REGISTRY" \
+            --username "$SWR_USERNAME" --password-stdin
+
+          printf '%s\n' 'FROM scratch' 'COPY marker.txt /marker.txt' > "$workdir/context/Dockerfile"
+          printf '%s\n' 'verl SWR repository bootstrap' > "$workdir/context/marker.txt"
+          image="$SWR_REGISTRY/$SWR_REPOSITORY:bootstrap-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker buildx build --platform linux/arm64 --load --provenance=false --sbom=false \
+            --tag "$image" "$workdir/context"
+          docker push "$image"
+          docker buildx imagetools inspect "$image" > /dev/null
+          printf 'Verified `%s` in SWR.\n' "$image" >> "$GITHUB_STEP_SUMMARY"
