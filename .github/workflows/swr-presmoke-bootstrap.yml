@@ -20,6 +20,15 @@ jobs:
       SWR_USERNAME: ${{ secrets.SWR_USERNAME }}
       SWR_PASSWORD: ${{ secrets.SWR_PASSWORD }}
     steps:
+      - name: Verify Docker login
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d "${RUNNER_TEMP}/swr-login.XXXXXXXX")
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$SWR_PASSWORD" | docker login "$SWR_REGISTRY" --username "$SWR_USERNAME" --password-stdin
+
       - name: Query the SWR repository
         id: repository
         shell: bash
@@ -41,7 +50,7 @@ jobs:
 
           connection = http.client.HTTPSConnection(registry, timeout=30)
           credentials = base64.b64encode(f'{username}:{password}'.encode()).decode()
-          query = urlencode({'service': 'dockyard', 'scope': f'repository:{repository}:pull'})
+          query = urlencode({'service': 'dockyard', 'scope': f'repository:{repository}:pull,push'})
           connection.request('GET', f'/swr/auth/v2/registry/auth/?{query}',
                              headers={'Authorization': f'Basic {credentials}'})
           response = connection.getresponse()
@@ -51,6 +60,22 @@ jobs:
           token = authentication.get('token') or authentication.get('access_token')
           if not token:
               sys.exit('SWR authentication returned no registry token.')
+
+          # Report the registry's explicit claims for this repository without logging the token.
+          token_fields = token.split('.')
+          if len(token_fields) == 3:
+              try:
+                  claims = json.loads(base64.urlsafe_b64decode(token_fields[1] + '==='))
+                  access = {
+                      action
+                      for entry in claims.get('access', [])
+                      if entry.get('type') == 'repository' and entry.get('name') == repository
+                      for action in entry.get('actions', [])
+                      if action in ('pull', 'push', '*')
+                  }
+                  print(f'Registry token grants for the target repository: {sorted(access)}')
+              except (ValueError, TypeError, AttributeError):
+                  print('Repository grant claims unavailable.')
 
           connection.request('GET', f'/v2/{repository}/tags/list?n=1',
                              headers={'Authorization': f'Bearer {token}'})
@@ -62,6 +87,14 @@ jobs:
           ):
               state = 'missing'
           else:
+              try:
+                  errors = json.load(response).get('errors', [])
+                  for error in errors:
+                      code = error.get('code')
+                      if code in ('UNAUTHORIZED', 'DENIED', 'NAME_UNKNOWN', 'MANIFEST_UNKNOWN', 'UNSUPPORTED'):
+                          print(f'Registry error code: {code}')
+              except (ValueError, TypeError, AttributeError):
+                  pass
               sys.exit(f'SWR returned HTTP {response.status} while querying {repository}.')
 
           print(f'{repository}: {state}')
